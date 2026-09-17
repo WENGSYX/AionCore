@@ -18,7 +18,7 @@ use crate::ports::{
 use crate::scheduler::TeammateManager;
 use crate::session::{PrepareBatchResult, TeamSession, WakeInput};
 use crate::team_run::target_role_for;
-use crate::types::TeammateStatus;
+use crate::types::{TeammateRole, TeammateStatus};
 use crate::work_coordinator::{CommitResult, StartCommitResult, WorkBatch};
 use crate::work_source::WorkSource;
 
@@ -193,6 +193,7 @@ enum ExecuteResult {
 async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: WakeInput) -> ExecuteResult {
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
+    ctx.scheduler.begin_turn(&ctx.slot_id);
 
     let files = input
         .unread
@@ -300,7 +301,50 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
 
     let outcome = match ctx.turn_port.run_agent_turn(request).await {
         Ok(outcome) => outcome,
-        Err(error) if !prompt_accepted_seen.load(Ordering::SeqCst) && batch.team_run_ids.is_empty() => {
+        Err(AgentTurnExecutionError::Transport { reason }) if input.agent_role == TeammateRole::Lead => {
+            warn!(
+                team_id = %ctx.team_id,
+                slot_id = %ctx.slot_id,
+                batch_id = %batch.batch_id,
+                error = %reason,
+                "Lead agent turn lost its model stream; queuing continuation"
+            );
+            match ctx.session.recover_leader_transport_failure(&batch, &reason).await {
+                Ok(()) => {
+                    ctx.scheduler.clear_turn(&ctx.slot_id);
+                    let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+                    return ExecuteResult::ContinueDraining;
+                }
+                Err(error) => {
+                    warn!(
+                        team_id = %ctx.team_id,
+                        slot_id = %ctx.slot_id,
+                        batch_id = %batch.batch_id,
+                        error = %error,
+                        "Lead transport recovery failed; settling the original batch as failed"
+                    );
+                    mark_batch_messages_read(
+                        &ctx.mailbox,
+                        &ctx.team_id,
+                        &ctx.slot_id,
+                        &batch,
+                        "transport_recovery_failed",
+                    )
+                    .await;
+                    ctx.session
+                        .work_coordinator()
+                        .fail_batch(&batch, "transport_recovery_failed");
+                    ctx.scheduler.clear_turn(&ctx.slot_id);
+                    let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+                    return ExecuteResult::ContinueDraining;
+                }
+            }
+        }
+        Err(error)
+            if !matches!(error, AgentTurnExecutionError::Rejected { .. })
+                && !prompt_accepted_seen.load(Ordering::SeqCst)
+                && batch.team_run_ids.is_empty() =>
+        {
             warn!(
                 team_id = %ctx.team_id,
                 slot_id = %ctx.slot_id,
@@ -316,6 +360,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         }
         Err(error) if !prompt_accepted_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
             ctx.session.work_coordinator().retry_start(&batch, "already_running");
+            ctx.scheduler.clear_turn(&ctx.slot_id);
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
             return ExecuteResult::WaitForSignal;
         }
@@ -336,6 +381,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
             )
             .await;
             ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
+            ctx.scheduler.clear_turn(&ctx.slot_id);
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
             return ExecuteResult::ContinueDraining;
         }
@@ -383,12 +429,25 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         }
     }
 
-    match ctx.scheduler.finalize_turn(&ctx.slot_id, &[]).await {
+    // A successful Worker delivery already woke the Lead through its durable
+    // Message. Use the turn-bound signal rather than current mailbox state:
+    // Lead may have consumed the message before this finalization runs.
+    let lead_delivery = ctx.scheduler.take_lead_delivery(&ctx.slot_id).unwrap_or(false);
+    let suppress_duplicate_lead_wake = outcome.status.is_success() && lead_delivery;
+    let finalize_result = if suppress_duplicate_lead_wake {
+        ctx.scheduler
+            .finalize_turn_without_lead_notification(&ctx.slot_id, &[])
+            .await
+    } else {
+        ctx.scheduler.finalize_turn(&ctx.slot_id, &[]).await
+    };
+    match finalize_result {
         Ok(Some(wake_target)) if wake_target != ctx.slot_id => {
-            if let Err(error) = ctx
-                .session
-                .enqueue_leader_settle_signal(&wake_target, WorkSource::IdleNotification)
-                .await
+            if !suppress_duplicate_lead_wake
+                && let Err(error) = ctx
+                    .session
+                    .enqueue_leader_settle_signal(&wake_target, WorkSource::IdleNotification)
+                    .await
             {
                 warn!(
                     team_id = %ctx.team_id,

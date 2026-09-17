@@ -1,3 +1,4 @@
+mod coordination_migration;
 mod describe_support;
 mod response_builder;
 pub(crate) mod spawn_support;
@@ -24,9 +25,9 @@ use std::time::{Duration, Instant};
 use aionui_ai_agent::{ActiveLeaseRegistry, AgentError, AgentInstance, IWorkerTaskManager, IdleCleanupCoordinator};
 use aionui_api_types::{
     AddAgentRequest, CreateTeamRequest, GetConfigOptionsResponse, TeamAgentResponse, TeamAgentRuntimeStatus,
-    TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus,
-    TeamSessionStatusPayload, TeamToolCall, TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload,
-    TeamToolTransport, WebSocketMessage,
+    TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamSendMessageQueuedResponse, TeamSessionBinding,
+    TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamToolCall, TeamToolContextResponse,
+    TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport, WebSocketMessage,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id, now_ms};
 use aionui_db::models::TeamRow;
@@ -164,35 +165,25 @@ struct MemberRuntimeReconcileWork {
     owner: Option<AttachLease>,
 }
 
-const TEAM_RUNTIME_START_MAX_CONCURRENCY: usize = 3;
-const TEAM_RUNTIME_START_STAGGER_MIN: Duration = Duration::from_millis(500);
-const TEAM_RUNTIME_START_STAGGER_MID: Duration = Duration::from_millis(750);
-const TEAM_RUNTIME_START_STAGGER_MAX: Duration = Duration::from_secs(1);
-
-fn adaptive_team_runtime_start_stagger(parallelism: usize) -> Duration {
-    match parallelism {
-        8.. => TEAM_RUNTIME_START_STAGGER_MIN,
-        4..=7 => TEAM_RUNTIME_START_STAGGER_MID,
-        _ => TEAM_RUNTIME_START_STAGGER_MAX,
-    }
-}
-
-fn host_team_runtime_start_stagger() -> Duration {
-    adaptive_team_runtime_start_stagger(std::thread::available_parallelism().map(usize::from).unwrap_or(1))
+fn host_team_runtime_start_concurrency() -> usize {
+    // Runtime startup is already bounded by the host scheduler and by the
+    // per-team semaphore.  Use the host's actual parallelism instead of a
+    // fixed three-worker ceiling; a multi-worker mathematics run should not
+    // spend several seconds waiting for an artificial admission interval.
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1)
 }
 
 struct TeamRuntimeStartGate {
     semaphore: Arc<Semaphore>,
-    last_started_at: tokio::sync::Mutex<Option<Instant>>,
-    stagger: Duration,
 }
 
 impl TeamRuntimeStartGate {
     fn new() -> Self {
         Self {
-            semaphore: Arc::new(Semaphore::new(TEAM_RUNTIME_START_MAX_CONCURRENCY)),
-            last_started_at: tokio::sync::Mutex::new(None),
-            stagger: host_team_runtime_start_stagger(),
+            semaphore: Arc::new(Semaphore::new(host_team_runtime_start_concurrency())),
         }
     }
 
@@ -203,14 +194,6 @@ impl TeamRuntimeStartGate {
             .acquire_owned()
             .await
             .map_err(|_| TeamError::InvalidRequest("team runtime start gate closed".to_owned()))?;
-        let mut last_started_at = self.last_started_at.lock().await;
-        if let Some(previous) = *last_started_at {
-            let remaining = self.stagger.saturating_sub(previous.elapsed());
-            if !remaining.is_zero() {
-                tokio::time::sleep(remaining).await;
-            }
-        }
-        *last_started_at = Some(Instant::now());
         Ok(permit)
     }
 }
@@ -229,6 +212,7 @@ fn spawn_rebuild_agent_process(
     user_id: String,
     agent: TeamAgent,
     cfg: TeamMcpStdioConfig,
+    coordination_protocol: aionui_api_types::TeamCoordinationProtocol,
 ) {
     jobs.spawn(async move {
         let team_id = cfg.team_id.clone();
@@ -244,7 +228,7 @@ fn spawn_rebuild_agent_process(
         );
         let attach_started_at = Instant::now();
         let result = provisioner
-            .attach_agent_process(&user_id, &agent, cfg, &task_manager)
+            .attach_agent_process(&user_id, &agent, cfg, &task_manager, coordination_protocol)
             .await;
         let duration_ms = attach_started_at.elapsed().as_millis();
         match &result {
@@ -333,6 +317,7 @@ pub struct TeamSessionService {
     /// Canonical Team work adapter. AppServices installs it once after
     /// constructing the shared command and query services.
     team_work_runtime: OnceLock<Arc<TeamWorkRuntimeService>>,
+    coordination_migration_keys: OnceLock<coordination_migration::MigrationTrust>,
     /// Back-pointer used by [`TeamSession::spawn_agent`] to reach DB-facing
     /// orchestration without threading the service through every session method.
     /// Stored as `Weak` so the session map does not create a strong cycle with
@@ -416,6 +401,7 @@ impl TeamSessionService {
             runtime_start_gates: Arc::new(DashMap::new()),
             idempotency_receipts: Arc::new(AsyncMutex::new(HashMap::new())),
             team_work_runtime: OnceLock::new(),
+            coordination_migration_keys: OnceLock::new(),
             self_ref: weak.clone(),
         })
     }
@@ -426,12 +412,10 @@ impl TeamSessionService {
             .entry(team_id.to_owned())
             .or_insert_with(|| Arc::new(TeamRuntimeStartGate::new()))
             .clone();
-        let stagger_ms = gate.stagger.as_millis();
         let permit = gate.acquire().await?;
         debug!(
             team_id,
-            stagger_ms,
-            max_concurrency = TEAM_RUNTIME_START_MAX_CONCURRENCY,
+            max_concurrency = host_team_runtime_start_concurrency(),
             "team runtime start admitted"
         );
         Ok(permit)
@@ -586,6 +570,7 @@ impl TeamSessionService {
         };
 
         let row = TeamRow {
+            coordination_protocol: Some(serde_json::to_string(&req.coordination_protocol)?),
             id: team_id.clone(),
             user_id: user_id.to_owned(),
             name: req.name.clone(),
@@ -606,6 +591,7 @@ impl TeamSessionService {
         }
 
         let team = Team {
+            coordination_protocol: req.coordination_protocol,
             id: team_id,
             user_id: user_id.to_owned(),
             name: req.name,
@@ -1726,8 +1712,22 @@ impl TeamSessionService {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let snapshot = session.work_coordinator().snapshot();
+                let snapshot = session.work_snapshot().await;
                 session.team_run_manager().publish_snapshot_update(&snapshot);
+                // Slow notifications are independent per Worker.  Handle them
+                // together so one slow mailbox/database operation cannot delay
+                // notifications for every other slot in the same minute tick.
+                futures_util::future::join_all(snapshot.slots.iter().map(|slot| async {
+                    if let Err(error) = session.notify_leader_slow_turn(slot).await {
+                        warn!(
+                            team_id = %session.team_id(),
+                            slot_id = %slot.slot_id,
+                            error = %error,
+                            "slow Worker turn notification failed"
+                        );
+                    }
+                }))
+                .await;
             }
         })
     }
@@ -1788,7 +1788,6 @@ impl TeamSessionService {
         let provisioner = self.provisioner();
         let task_manager = self.task_manager.clone();
         let started_at = Instant::now();
-        let start_stagger = host_team_runtime_start_stagger();
         let mut rebuild_jobs: Vec<TeamAgent> = agents.to_vec();
         rebuild_jobs.sort_by_key(|agent| match agent.role {
             TeammateRole::Lead => 0,
@@ -1798,51 +1797,15 @@ impl TeamSessionService {
         info!(
             team_id,
             agent_count = agents.len(),
-            max_concurrency = TEAM_RUNTIME_START_MAX_CONCURRENCY,
-            start_stagger_ms = start_stagger.as_millis(),
+            max_concurrency = host_team_runtime_start_concurrency(),
+            start_stagger_ms = 0u128,
             "team agent rebuild started"
         );
 
         let mut outcomes = Vec::new();
         let mut jobs = JoinSet::new();
-        let mut failed = false;
 
-        for (launched_count, agent) in rebuild_jobs.into_iter().enumerate() {
-            while jobs.len() >= TEAM_RUNTIME_START_MAX_CONCURRENCY {
-                if let Some(outcome) = join_next_rebuild_outcome(&mut jobs).await? {
-                    failed = outcome.result.is_err();
-                    outcomes.push(outcome);
-                }
-                if failed {
-                    break;
-                }
-            }
-            if failed {
-                break;
-            }
-
-            if launched_count > 0 {
-                let stagger = tokio::time::sleep(start_stagger);
-                tokio::pin!(stagger);
-                loop {
-                    tokio::select! {
-                        _ = &mut stagger => break,
-                        outcome = join_next_rebuild_outcome(&mut jobs), if !jobs.is_empty() => {
-                            if let Some(outcome) = outcome? {
-                                failed = outcome.result.is_err();
-                                outcomes.push(outcome);
-                            }
-                            if failed {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if failed {
-                    break;
-                }
-            }
-
+        for agent in rebuild_jobs {
             let cfg = session.mcp_stdio_config(&agent.slot_id);
             self.broadcast_agent_runtime_status(team_id, &agent, TeamAgentRuntimeStatus::Pending, None);
             spawn_rebuild_agent_process(
@@ -1852,6 +1815,7 @@ impl TeamSessionService {
                 user_id.to_owned(),
                 agent,
                 cfg,
+                session.scheduler().coordination_protocol,
             );
         }
 
@@ -1874,8 +1838,8 @@ impl TeamSessionService {
             success_count,
             failure_count = failures.len(),
             duration_ms = started_at.elapsed().as_millis(),
-            max_concurrency = TEAM_RUNTIME_START_MAX_CONCURRENCY,
-            start_stagger_ms = start_stagger.as_millis(),
+            max_concurrency = host_team_runtime_start_concurrency(),
+            start_stagger_ms = 0u128,
             "team agent rebuild completed"
         );
 
@@ -2117,15 +2081,8 @@ impl TeamSessionService {
                 slot_work: Vec::new(),
             });
         };
-        let snapshot = session.work_coordinator().snapshot();
-        let active_run = session.team_run_manager().current_payload(&snapshot).filter(|run| {
-            matches!(
-                run.status,
-                aionui_api_types::TeamRunStatus::Accepted
-                    | aionui_api_types::TeamRunStatus::Running
-                    | aionui_api_types::TeamRunStatus::Cancelling
-            )
-        });
+        let snapshot = session.work_snapshot().await;
+        let active_run = session.team_run_manager().current_payload(&snapshot);
         let slot_work = snapshot.slots.iter().map(TeamRunManager::slot_payload).collect();
         Ok(TeamRunStateResponse {
             session_generation: Some(snapshot.session_generation),
@@ -2210,10 +2167,26 @@ impl TeamSessionService {
             conversation_id: Some(conversation_id.to_owned()),
             transport: TeamToolTransport::CliAssumed,
         };
-        let allowed_tools = aionui_api_types::team_tool_descriptors_for_role(role_to_tool_role(agent.role))
-            .into_iter()
-            .map(|descriptor| descriptor.name)
-            .collect::<Vec<_>>();
+        let protocol = team_row
+            .coordination_protocol
+            .as_deref()
+            .map(serde_json::from_str::<aionui_api_types::TeamCoordinationProtocol>)
+            .transpose()
+            .map_err(|_| {
+                error_payload(
+                    TeamToolErrorCode::RuntimeContextMissing,
+                    "Team coordination protocol is invalid or requires migration",
+                )
+            })?
+            .unwrap_or_default();
+        let allowed_tools = if protocol.is_managed() {
+            Vec::new()
+        } else {
+            aionui_api_types::team_tool_descriptors_for_role(role_to_tool_role(agent.role))
+        }
+        .into_iter()
+        .map(|descriptor| descriptor.name)
+        .collect::<Vec<_>>();
         Ok(ResolvedTeamToolContext {
             response: TeamToolContextResponse {
                 in_team: true,
@@ -2535,9 +2508,25 @@ impl TeamSessionService {
         files: Option<Vec<String>>,
         idempotency_key: Option<String>,
     ) -> Result<TeamRunAckResponse, TeamError> {
+        self.send_message_to_agent_in_workspace(user_id, team_id, slot_id, content, files, idempotency_key, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_message_to_agent_in_workspace(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        content: &str,
+        files: Option<Vec<String>>,
+        idempotency_key: Option<String>,
+        workspace: Option<String>,
+    ) -> Result<TeamRunAckResponse, TeamError> {
         let lifecycle_lock = self.lifecycle_lock(team_id);
         let _lifecycle_guard = lifecycle_lock.read().await;
         self.load_owned_team(user_id, team_id).await?;
+        let workspace = workspace.as_deref().map(validate_create_workspace_path).transpose()?;
         let idempotency_key = Self::normalize_idempotency_key(idempotency_key.as_deref())?;
         let gate = self
             .idempotency_gate(team_id, slot_id, idempotency_key.as_deref(), content, files.as_ref())
@@ -2556,6 +2545,8 @@ impl TeamSessionService {
                         .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
                     Arc::clone(&entry.session)
                 };
+                self.bind_idle_agent_workspace(user_id, team_id, slot_id, &session, workspace.as_deref())
+                    .await?;
                 session
                     .send_message_to_agent(slot_id, content, files, idempotency_key.as_deref())
                     .await
@@ -2586,10 +2577,91 @@ impl TeamSessionService {
                     .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
                 Arc::clone(&entry.session)
             };
+            self.bind_idle_agent_workspace(user_id, team_id, slot_id, &session, workspace.as_deref())
+                .await?;
             session
                 .send_message_to_agent(slot_id, content, files, idempotency_key.as_deref())
                 .await
         }
+    }
+
+    /// Persist a provenance-preserving Worker delivery to this Team's Lead.
+    /// Unlike a user-authored Agent message, this path records the active
+    /// Worker turn's successful Lead delivery so finalization does not enqueue
+    /// a redundant idle notification.
+    pub async fn send_agent_delivery_to_lead(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        source_slot_id: &str,
+        content: &str,
+        files: Option<Vec<String>>,
+        idempotency_key: Option<String>,
+    ) -> Result<TeamSendMessageQueuedResponse, TeamError> {
+        let lifecycle_lock = self.lifecycle_lock(team_id);
+        let _lifecycle_guard = lifecycle_lock.read().await;
+        self.load_owned_team(user_id, team_id).await?;
+        let idempotency_key = Self::normalize_idempotency_key(idempotency_key.as_deref())?;
+        self.ensure_session_inner_unlocked(team_id).await?;
+        let session = {
+            let entry = self
+                .sessions
+                .get(team_id)
+                .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
+            Arc::clone(&entry.session)
+        };
+        let lead_slot_id = session
+            .scheduler()
+            .find_lead_slot_id()
+            .await
+            .ok_or_else(|| TeamError::AgentNotFound("no lead agent in team".into()))?;
+        let result = session
+            .send_agent_message_from_agent_with_idempotency(
+                source_slot_id,
+                &lead_slot_id,
+                content,
+                files,
+                idempotency_key.as_deref(),
+            )
+            .await?;
+        Ok(TeamSendMessageQueuedResponse {
+            team_run_id: result.team_run_id,
+            target: result.target,
+        })
+    }
+
+    async fn bind_idle_agent_workspace(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        session: &TeamSession,
+        workspace: Option<&str>,
+    ) -> Result<(), TeamError> {
+        let Some(workspace) = workspace else {
+            return Ok(());
+        };
+        let agent = session.scheduler().get_agent(slot_id).await?;
+        let status = session.scheduler().get_status(slot_id).await?;
+        if !crate::scheduler::is_settled(status) {
+            return Err(TeamError::InvalidRequest(format!(
+                "cannot change workspace for active Team agent {slot_id}"
+            )));
+        }
+        if self
+            .conversation_port
+            .conversation_workspace(&agent.conversation_id)
+            .await?
+            .as_deref()
+            == Some(workspace)
+        {
+            return Ok(());
+        }
+        self.conversation_port
+            .patch_runtime_config(&agent.conversation_id, serde_json::json!({ "workspace": workspace }))
+            .await?;
+        self.rebuild_agent_processes(team_id, session, user_id, std::slice::from_ref(&agent))
+            .await
     }
 
     /// Best-effort runtime wake for mailbox rows already committed by the
@@ -2799,6 +2871,47 @@ impl TeamSessionService {
             .await
     }
 
+    /// Runtime-authenticated Lead dispatch. The caller slot is derived from
+    /// the signed conversation binding, then the session's agent-to-agent
+    /// enqueue path preserves `McpSendMessage` provenance for the active run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_agent_message_from_runtime_with_idempotency(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        from_slot_id: &str,
+        to_slot_id: &str,
+        content: &str,
+        files: Option<Vec<String>>,
+        idempotency_key: Option<String>,
+        workspace: Option<String>,
+    ) -> Result<AgentMessageQueueResult, TeamError> {
+        let lifecycle_lock = self.lifecycle_lock(team_id);
+        let _lifecycle_guard = lifecycle_lock.read().await;
+        self.load_owned_team(user_id, team_id).await?;
+        let workspace = workspace.as_deref().map(validate_create_workspace_path).transpose()?;
+        let idempotency_key = Self::normalize_idempotency_key(idempotency_key.as_deref())?;
+        self.ensure_session_inner_unlocked(team_id).await?;
+        let session = {
+            let entry = self
+                .sessions
+                .get(team_id)
+                .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
+            Arc::clone(&entry.session)
+        };
+        self.bind_idle_agent_workspace(user_id, team_id, to_slot_id, &session, workspace.as_deref())
+            .await?;
+        session
+            .send_agent_message_from_agent_with_idempotency(
+                from_slot_id,
+                to_slot_id,
+                content,
+                files,
+                idempotency_key.as_deref(),
+            )
+            .await
+    }
+
     pub async fn shutdown_agent_in_session(
         &self,
         team_id: &str,
@@ -2876,19 +2989,8 @@ mod tests {
     };
 
     #[test]
-    fn team_runtime_start_stagger_stays_within_adaptive_half_to_one_second_window() {
-        assert_eq!(
-            super::adaptive_team_runtime_start_stagger(16),
-            std::time::Duration::from_millis(500)
-        );
-        assert_eq!(
-            super::adaptive_team_runtime_start_stagger(6),
-            std::time::Duration::from_millis(750)
-        );
-        assert_eq!(
-            super::adaptive_team_runtime_start_stagger(2),
-            std::time::Duration::from_secs(1)
-        );
+    fn team_runtime_start_concurrency_follows_host_parallelism() {
+        assert!(super::host_team_runtime_start_concurrency() >= 1);
     }
 
     #[test]
@@ -2905,7 +3007,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn team_runtime_start_gate_applies_the_adaptive_interval_without_three_second_delay() {
+    async fn team_runtime_start_gate_has_no_artificial_admission_interval() {
         let gate = TeamRuntimeStartGate::new();
         let first = gate.acquire().await.unwrap();
         drop(first);
@@ -2916,12 +3018,8 @@ mod tests {
         drop(second);
 
         assert!(
-            elapsed >= gate.stagger.saturating_sub(std::time::Duration::from_millis(40)),
-            "runtime starts must preserve the adaptive admission interval: {elapsed:?}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "runtime admission must not regress to the old fixed three-second delay: {elapsed:?}"
+            elapsed < std::time::Duration::from_millis(100),
+            "runtime admission must not wait on a fixed stagger: {elapsed:?}"
         );
     }
 
@@ -3134,6 +3232,7 @@ mod tests {
 
     fn two_agent_team_request(name: &str) -> aionui_api_types::CreateTeamRequest {
         aionui_api_types::CreateTeamRequest {
+            coordination_protocol: Default::default(),
             name: name.into(),
             agents: vec![
                 aionui_api_types::TeamAgentInput {
@@ -3994,6 +4093,24 @@ mod tests {
         assert_eq!(active_run.slot_work.len(), 1);
         assert_eq!(active_run.slot_work[0].slot_id, ack.run.slot_work[0].slot_id);
         assert_eq!(active_run.slot_work[0].role, TeamRunTargetRole::Lead);
+
+        let session = Arc::clone(&svc.sessions.get(&created.id).expect("session").session);
+        session
+            .team_run_manager()
+            .apply_work_summary(crate::work_coordinator::RunWorkSummary {
+                team_run_id: ack.run.team_run_id.clone(),
+                queued_intent_count: 0,
+                starting_batch_count: 0,
+                running_batch_count: 0,
+                active_enqueue_lease_count: 0,
+                paused_intent_count: 0,
+                failed_intent_count: 0,
+                slots: Vec::new(),
+            });
+        let completed_state = svc.get_run_state("user-test", &created.id).await.unwrap();
+        let completed_run = completed_state.active_run.expect("completed run state");
+        assert_eq!(completed_run.team_run_id, ack.run.team_run_id);
+        assert_eq!(completed_run.status, aionui_api_types::TeamRunStatus::Completed);
     }
 
     #[tokio::test]

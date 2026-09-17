@@ -44,7 +44,37 @@ impl TeammateManager {
     }
 
     pub async fn mark_idle(&self, slot_id: &str, summary: Option<&str>) -> Result<Option<String>, TeamError> {
-        self.set_status(slot_id, TeammateStatus::Idle).await?;
+        self.mark_idle_with_lead_notification(slot_id, summary, true).await
+    }
+
+    /// Mark a Worker idle without writing the synthetic Lead notification
+    /// when the Worker already delivered a durable message to the Lead.
+    pub async fn mark_idle_without_lead_notification(
+        &self,
+        slot_id: &str,
+        summary: Option<&str>,
+    ) -> Result<Option<String>, TeamError> {
+        self.mark_idle_with_lead_notification(slot_id, summary, false).await
+    }
+
+    pub(crate) async fn mark_idle_with_lead_notification(
+        &self,
+        slot_id: &str,
+        summary: Option<&str>,
+        notify_lead: bool,
+    ) -> Result<Option<String>, TeamError> {
+        self.mark_settled_with_lead_notification(slot_id, summary, notify_lead, TeammateStatus::Idle)
+            .await
+    }
+
+    pub(crate) async fn mark_settled_with_lead_notification(
+        &self,
+        slot_id: &str,
+        summary: Option<&str>,
+        notify_lead: bool,
+        status: TeammateStatus,
+    ) -> Result<Option<String>, TeamError> {
+        self.set_status(slot_id, status).await?;
 
         let is_lead = {
             let slots = self.slots.lock().await;
@@ -58,7 +88,8 @@ impl TeammateManager {
             return Ok(None);
         }
 
-        if let Some(lead_slot_id) = self.find_lead_slot_id().await
+        if notify_lead
+            && let Some(lead_slot_id) = self.find_lead_slot_id().await
             && lead_slot_id != slot_id
         {
             self.mailbox

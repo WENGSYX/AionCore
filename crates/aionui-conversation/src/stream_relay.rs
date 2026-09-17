@@ -1,16 +1,19 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aionui_ai_agent::protocol::events::{ErrorEventData, TipType};
 use aionui_ai_agent::{AgentSendError, AgentStreamEvent, protocol::events::ThinkingEventData};
 
 use crate::response_middleware::{ISkillLoadService, MessageMiddleware, MiddlewareResult};
 use crate::skill_resolver::{LoadedAgentSkill, SkillResolver};
-use aionui_api_types::{AgentErrorCode, WebSocketMessage};
+use aionui_api_types::{
+    AgentErrorCode, AgentErrorOwnership, AgentErrorResolution, AgentErrorResolutionKind, WebSocketMessage,
+};
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case, now_ms};
 
 use crate::runtime_persistence::RuntimePersistenceCoordinator;
 use crate::runtime_state::ConversationRuntimeStateService;
-use crate::service::ConversationService;
+use crate::service::{ConversationAgentTurnStarted, ConversationAgentTurnStartedCallback, ConversationService};
 use crate::stream_persistence::{
     PersistedTextSegment, StreamPersistenceAdapter, TextSegmentState, ThinkingSegmentState,
 };
@@ -112,6 +115,8 @@ pub struct StreamRelay {
     adapter: StreamPersistenceAdapter,
     complete_turn: bool,
     defer_clean_terminal_errors: bool,
+    on_started: Option<ConversationAgentTurnStartedCallback>,
+    prompt_accepted: Option<Arc<AtomicBool>>,
 }
 
 impl StreamRelay {
@@ -137,6 +142,8 @@ impl StreamRelay {
             adapter,
             complete_turn: true,
             defer_clean_terminal_errors: false,
+            on_started: None,
+            prompt_accepted: None,
         }
     }
 
@@ -168,6 +175,20 @@ impl StreamRelay {
 
     pub fn with_defer_clean_terminal_errors(mut self, enabled: bool) -> Self {
         self.defer_clean_terminal_errors = enabled;
+        self
+    }
+
+    /// Notify the Team coordinator as soon as the agent stream accepts a
+    /// turn. ACP emits a `Start` event before the prompt RPC completes, while
+    /// lightweight test agents may only emit their first terminal/output
+    /// event; both cases provide a useful ownership boundary.
+    pub fn with_started_callback(
+        mut self,
+        on_started: Option<ConversationAgentTurnStartedCallback>,
+        prompt_accepted: Arc<AtomicBool>,
+    ) -> Self {
+        self.on_started = on_started;
+        self.prompt_accepted = Some(prompt_accepted);
         self
     }
 
@@ -229,6 +250,7 @@ impl StreamRelay {
         let mut attempt = TurnAttemptSummary::default();
 
         loop {
+            let mut injected_send_error = false;
             let recv_result = if send_error_done {
                 if let Some(send_error) = pending_send_error.take() {
                     match rx.try_recv() {
@@ -246,6 +268,7 @@ impl StreamRelay {
                                 ownership = ?send_error.ownership(),
                                 "Injecting stream error for failed agent send"
                             );
+                            injected_send_error = true;
                             Ok(AgentStreamEvent::Error(send_error.into_stream_error()))
                         }
                         Err(TryRecvError::Lagged(n)) => Err(broadcast::error::RecvError::Lagged(n)),
@@ -280,6 +303,32 @@ impl StreamRelay {
                         continue;
                     }
 
+                    let establishes_turn = matches!(
+                        &event,
+                        AgentStreamEvent::Start(_)
+                            | AgentStreamEvent::Thinking(_)
+                            | AgentStreamEvent::Text(_)
+                            | AgentStreamEvent::ToolCall(_)
+                            | AgentStreamEvent::AcpToolCall(_)
+                            | AgentStreamEvent::ToolGroup(_)
+                            | AgentStreamEvent::Tips(_)
+                            | AgentStreamEvent::Finish(_)
+                            | AgentStreamEvent::Error(_)
+                    );
+                    if establishes_turn
+                        && !injected_send_error
+                        && !self
+                            .prompt_accepted
+                            .as_ref()
+                            .is_some_and(|accepted| accepted.swap(true, Ordering::SeqCst))
+                        && let Some(on_started) = self.on_started.clone()
+                    {
+                        on_started(ConversationAgentTurnStarted {
+                            conversation_id: self.conversation_id.clone(),
+                            turn_id: self.turn_id.clone(),
+                        })
+                        .await;
+                    }
                     if !first_agent_event_logged {
                         first_agent_event_logged = true;
                         info!(
@@ -364,13 +413,29 @@ impl StreamRelay {
                             }
                         }
                         AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_) => {
+                            // Some ACP clients report an upstream disconnect as a
+                            // normal Finish after writing their reconnect trace to
+                            // the text stream. Promote that trace to a structured
+                            // retryable error so Team can continue the existing
+                            // Lead turn without replaying its side effects.
+                            let transport_error = if matches!(&event, AgentStreamEvent::Finish(_)) {
+                                detect_transport_disconnect(&full_text_buffer)
+                            } else {
+                                None
+                            };
+                            let effective_event = transport_error
+                                .as_ref()
+                                .map(|data| AgentStreamEvent::Error(data.clone()));
+                            let event_for_terminal = effective_event.as_ref().unwrap_or(&event);
                             let elapsed_ms = now_ms() - started_at;
-                            let event_type = if matches!(event, AgentStreamEvent::Finish(_)) {
+                            let event_type = if transport_error.is_some() {
+                                "TransportDisconnect"
+                            } else if matches!(event, AgentStreamEvent::Finish(_)) {
                                 "Finish"
                             } else {
                                 "Error"
                             };
-                            let terminal = Self::terminal_from_event(&event);
+                            let terminal = Self::terminal_from_event(event_for_terminal);
                             info!(
                                 target: "aionui_feedback_diagnostics",
                                 diagnostic_event = "feedback.runtime.turn_terminal",
@@ -422,7 +487,7 @@ impl StreamRelay {
                                 self.close_active_text_segment(
                                     &mut active_text,
                                     &mut text_segments,
-                                    if matches!(event, AgentStreamEvent::Error(_)) {
+                                    if matches!(event_for_terminal, AgentStreamEvent::Error(_)) {
                                         "error"
                                     } else {
                                         "finish"
@@ -430,8 +495,8 @@ impl StreamRelay {
                                 )
                                 .await;
                             }
-                            self.forward_to_websocket(&event);
-                            if let AgentStreamEvent::Error(data) = &event {
+                            self.forward_to_websocket(event_for_terminal);
+                            if let AgentStreamEvent::Error(data) = event_for_terminal {
                                 attempt.terminal_error = Some(data.clone());
                             }
                             let mut outcome = if deleting {
@@ -441,7 +506,8 @@ impl StreamRelay {
                                     attempt: attempt.clone(),
                                 }
                             } else {
-                                self.finalize(&full_text_buffer, &text_segments, &event, terminal).await
+                                self.finalize(&full_text_buffer, &text_segments, event_for_terminal, terminal)
+                                    .await
                             };
                             outcome.attempt = attempt.clone();
                             if !full_text_buffer.is_empty() {
@@ -775,6 +841,46 @@ impl StreamRelay {
     }
 }
 
+/// Detect the Codex ACP failure mode where the CLI emits reconnect diagnostics
+/// as text and then closes with a misleading Finish event. Keep this matcher
+/// deliberately narrow so ordinary mathematical prose mentioning disconnects
+/// is never classified as a transport failure.
+pub fn detect_transport_disconnect(text: &str) -> Option<ErrorEventData> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("stream disconnected before completion") || !lower.contains("error sending request for url") {
+        return None;
+    }
+
+    let detail = text
+        .lines()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(ErrorEventData::classified(
+        "The model stream disconnected before completion.",
+        AgentErrorCode::UserLlmProviderNetworkError,
+        AgentErrorOwnership::UserLlmProvider,
+        (!detail.trim().is_empty()).then_some(detail),
+        true,
+        false,
+        Some(AgentErrorResolution::new(
+            AgentErrorResolutionKind::ReconnectAgent,
+            None,
+        )),
+    ))
+}
+
+/// Recognize the concise message retained after a raw disconnect trace has
+/// already been converted into structured error data.
+pub fn is_transport_disconnect_message(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("stream disconnected before completion")
+}
+
 struct SharedSkillResolver {
     resolver: Arc<dyn SkillResolver>,
     allowed_skill_names: Vec<String>,
@@ -808,6 +914,29 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tracing::Level;
     use tracing_subscriber::fmt;
+
+    #[test]
+    fn detects_codex_finish_with_disconnect_trace() {
+        let error = detect_transport_disconnect(
+            "Reconnecting... 1/5\nReconnecting... 5/5\nstream disconnected before completion:\nerror sending request for url (http://provider/responses)",
+        )
+        .expect("transport trace should be classified");
+        assert_eq!(error.code, Some(AgentErrorCode::UserLlmProviderNetworkError));
+        assert_eq!(error.retryable, Some(true));
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("stream disconnected before completion")
+        );
+    }
+
+    #[test]
+    fn does_not_detect_ordinary_disconnect_prose() {
+        assert!(detect_transport_disconnect("The proof disconnects the graph into two components.").is_none());
+        assert!(detect_transport_disconnect("stream disconnected before completion").is_none());
+    }
 
     // ── run() async tests ─────────────────────────────────────────
 
@@ -936,6 +1065,51 @@ mod tests {
 
         let content: serde_json::Value = serde_json::from_str(&msg.content).unwrap();
         assert_eq!(content["content"], "Hello World");
+    }
+
+    #[tokio::test]
+    async fn started_callback_fires_on_start_event_before_terminal() {
+        use aionui_ai_agent::protocol::events::{FinishEventData, StartEventData};
+        use tokio::sync::oneshot;
+
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, _) = broadcast::channel(64);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = oneshot::channel();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let callback_tx = Arc::clone(&started_tx);
+        let callback: ConversationAgentTurnStartedCallback = Arc::new(move |started| {
+            let callback_tx = Arc::clone(&callback_tx);
+            Box::pin(async move {
+                if let Some(tx) = callback_tx.lock().unwrap().take() {
+                    let _ = tx.send(started);
+                }
+            })
+        });
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo,
+            bus,
+        )
+        .with_started_callback(Some(callback), Arc::clone(&accepted));
+        let relay_task = tokio::spawn(relay.consume(tx.subscribe()));
+
+        tx.send(AgentStreamEvent::Start(StartEventData { session_id: None }))
+            .unwrap();
+        let started = tokio::time::timeout(std::time::Duration::from_secs(1), started_rx)
+            .await
+            .expect("started callback should run on Start")
+            .expect("started callback sender should remain available");
+        assert_eq!(started.conversation_id, "conv-1");
+        assert_eq!(started.turn_id, "turn-1");
+        assert!(accepted.load(Ordering::SeqCst));
+
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        relay_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -1108,6 +1282,40 @@ mod tests {
         let content: serde_json::Value = serde_json::from_str(&msg.content).unwrap();
         assert_eq!(content["content"], "Something went wrong");
         assert_eq!(content["type"], "error");
+    }
+
+    #[tokio::test]
+    async fn run_disconnect_trace_in_finish_becomes_retryable_error() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let (tx, rx) = broadcast::channel(64);
+        let relay = StreamRelay::new(
+            "conv-1".into(),
+            "asst-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            repo,
+            bus,
+        );
+
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Reconnecting... 5/5\nstream disconnected before completion:\nerror sending request for url (http://provider/responses)".into(),
+        }))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+
+        let outcome = relay.consume(rx).await;
+        assert_eq!(
+            outcome.terminal,
+            RelayTerminal::Error {
+                code: Some(AgentErrorCode::UserLlmProviderNetworkError),
+                retryable: Some(true),
+            }
+        );
+        assert_eq!(
+            outcome.attempt.terminal_error.as_ref().and_then(|error| error.code),
+            Some(AgentErrorCode::UserLlmProviderNetworkError)
+        );
     }
 
     #[test]
